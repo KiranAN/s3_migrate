@@ -1,11 +1,10 @@
 
 import argparse
 import csv
-import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from functools import partial
 
 import boto3
 from botocore.config import Config
@@ -35,7 +34,6 @@ def read_folders(csv_file):
             if not folder:
                 continue
 
-            # Allow simple folder names such as 1a, 2a, customer_123
             if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
                 raise ValueError(f"Invalid folder name: {folder}")
 
@@ -55,8 +53,18 @@ def migrate_folder(
     page_size=1000,
     max_workers=20
 ):
-    source_folder = f"{source_prefix}{folder}/"
-    destination_folder = f"{destination_prefix}{folder}/"
+    source_prefix = source_prefix.strip("/")
+    destination_prefix = destination_prefix.strip("/")
+
+    source_folder = (
+        f"{source_prefix}/{folder}/"
+        if source_prefix else f"{folder}/"
+    )
+
+    destination_folder = (
+        f"{destination_prefix}/{folder}/"
+        if destination_prefix else f"{folder}/"
+    )
 
     logger.info("Starting folder migration: %s", folder)
 
@@ -76,6 +84,13 @@ def migrate_folder(
         destination_key = destination_folder + relative_key
 
         if dry_run:
+            logger.info(
+                "[DRY RUN] Copy s3://%s/%s -> s3://%s/%s",
+                source_bucket,
+                source_key,
+                destination_bucket,
+                destination_key
+            )
             return True
 
         s3.copy_object(
@@ -88,6 +103,8 @@ def migrate_folder(
         )
 
         return True
+
+    copy_function = copy_object
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
 
@@ -102,9 +119,7 @@ def migrate_folder(
 
             objects = page.get("Contents", [])
 
-            # Copy objects concurrently, but only one listing page
-            # is submitted at a time to keep memory bounded.
-            results = executor.map(copy_object, objects)
+            results = executor.map(copy_function, objects)
 
             page_copied = sum(
                 1 for result in results if result
@@ -113,7 +128,7 @@ def migrate_folder(
             copied += page_copied
 
             logger.info(
-                "Folder=%s Page=%s Objects=%s Total=%s",
+                "Folder=%s Page=%s PageObjects=%s TotalObjects=%s",
                 folder,
                 pages_processed,
                 len(objects),
@@ -121,48 +136,11 @@ def migrate_folder(
             )
 
     logger.info(
-        "Folder=%s listing complete. Pages=%s Objects=%s",
+        "Folder=%s completed. Pages=%s Objects=%s DryRun=%s",
         folder,
         pages_processed,
-        copied
-    )
-
-    # Keep migration metadata separate from original 1.json
-    metadata_key = f"{destination_folder}_migration.json"
-
-    metadata = {
-        "folder": folder,
-        "source_bucket": source_bucket,
-        "destination_bucket": destination_bucket,
-        "source_prefix": source_folder,
-        "destination_prefix": destination_folder,
-        "migration_status": (
-            "dry_run" if dry_run else "completed"
-        ),
-        "objects_copied": copied,
-        "pages_processed": pages_processed,
-        "migrated_at": datetime.now(timezone.utc).isoformat()
-    }
-
-    if dry_run:
-        logger.info(
-            "[DRY RUN] Would create metadata: s3://%s/%s",
-            destination_bucket,
-            metadata_key
-        )
-        return
-
-    s3.put_object(
-        Bucket=destination_bucket,
-        Key=metadata_key,
-        Body=json.dumps(metadata, indent=2).encode("utf-8"),
-        ContentType="application/json"
-    )
-
-    logger.info(
-        "Metadata created: s3://%s/%s",
-        destination_bucket,
-        metadata_key
+        copied,
+        dry_run
     )
 
 
@@ -195,7 +173,6 @@ def main():
     if args.max_workers < 1:
         parser.error("--max-workers must be at least 1")
 
-    # Retry transient S3 errors
     config = Config(
         retries={
             "max_attempts": 10,
